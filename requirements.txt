@@ -1,0 +1,8 @@
+# Core runtime dependencies (PyTorch + torch_npu + triton-ascend come from Ascend CANN 9.3 / vllm-ascend image)
+numpy>=1.26.0
+safetensors>=0.4.3
+transformers>=4.46.0
+sympy>=1.12
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.7.0

@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dsv41-ascend-engine"
+version = "0.7.0"
+description = "Heterogeneous Ascend 910B (PP=1/2/4/8) + Dynamic NUMA CPU + NVMe Inference Engine for DeepSeek-V4.1-Flash (763B)"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26.0",
+    "safetensors>=0.4.3",
+    "transformers>=4.48.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "pydantic>=2.0.0",
+]
+
+[project.scripts]
+dsv41-server = "dsv41_engine.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
