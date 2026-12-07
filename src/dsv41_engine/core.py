@@ -2779,7 +2779,8 @@ class DiskEngram(nn.Module):
         h = x.float()
         rstd = torch.rsqrt(h.square().mean(-1) + self.eps) * torch.rsqrt(key.square().mean(-1) + self.eps)
         dot = (h * weight * key).sum(-1) * rstd * (self.dim ** -0.5)
-        gate = torch.sigmoid(torch.copysign(dot.abs().clamp_min(self.clamp_value).sqrt(), dot))
+        mag = dot.abs().clamp_min(self.clamp_value).sqrt()
+        gate = torch.sigmoid(torch.where(dot < 0, -mag, mag))
         if token_mask is not None:
             gate = gate.masked_fill(~token_mask.unsqueeze(-1), 0.0)
         return (h + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(x.dtype)
