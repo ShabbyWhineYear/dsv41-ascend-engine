@@ -387,14 +387,22 @@ class LibDsv41:
             self._prefetched_cold_map = self._pending_prefetch_entries
             self._pending_prefetch_entries = {}
 
+    def _put_cold_lru(self, cidx: int, rslot: int):
+        """Insert/update cold_ring_lru[cidx] = rslot without ever leaking a replaced ring slot."""
+        old_slot = self.cold_ring_lru.get(cidx)
+        if old_slot is not None and old_slot != rslot:
+            if not self._prefetch_active and old_slot not in self.free_ring_slots:
+                self.free_ring_slots.append(old_slot)
+        self.cold_ring_lru[cidx] = rslot
+        self.cold_ring_lru.move_to_end(cidx)
+
     def finish_decode_cold_prefetch(self):
         """Commit any in-flight MoE-CORE cross-layer NVMe decode prefetch into cold_ring_lru (100% thread-safe!)."""
         if not self._decode_pf_pending:
             return
         self.lib.dsv41_cold_prefetch_wait()
         for cidx, rslot in self._decode_pf_pending:
-            self.cold_ring_lru[cidx] = rslot
-            self.cold_ring_lru.move_to_end(cidx)
+            self._put_cold_lru(cidx, rslot)
             self._just_prefetched_cidxs.add(cidx)
         self._decode_pf_pending = []
         self._decode_pf_cidx_set.clear()
@@ -408,6 +416,25 @@ class LibDsv41:
                 self.cold_ring_lru.pop(vc, None)
                 self._just_prefetched_cidxs.discard(vc)
                 return vs
+        if self._decode_pf_pending:
+            self.finish_decode_cold_prefetch()
+        if self._wave1_nvme_pending:
+            self.finish_batch_nvme_miss()
+        for fi, cand_slot in enumerate(self.free_ring_slots):
+            if cand_slot not in protected_rslots:
+                return self.free_ring_slots.pop(fi)
+        for vc, vs in self.cold_ring_lru.items():
+            if vs not in protected_rslots:
+                self.cold_ring_lru.pop(vc, None)
+                self._just_prefetched_cidxs.discard(vc)
+                return vs
+        used = set(protected_rslots)
+        used.update(self.cold_ring_lru.values())
+        used.update(self._prefetched_cold_map.values())
+        used.update(self._pending_prefetch_entries.values())
+        for cand_slot in range(self.ring_start, self.ring_start + self.ring_size):
+            if cand_slot not in used:
+                return cand_slot
         return -1
 
     def start_batch_nvme_miss_async(self, miss_cidxs: list[int], protected_rslots: set[int]) -> dict[int, int]:
@@ -444,8 +471,7 @@ class LibDsv41:
             return
         self.lib.dsv41_cold_prefetch_wait()
         for cidx, rslot in self._wave1_nvme_pending:
-            self.cold_ring_lru[cidx] = rslot
-            self.cold_ring_lru.move_to_end(cidx)
+            self._put_cold_lru(cidx, rslot)
         self._wave1_nvme_pending = []
 
     def start_decode_cold_prefetch(
@@ -604,13 +630,15 @@ class LibDsv41:
                 self.decode_pf_hits += 1
             return rslot
         self.cold_misses += 1
-        if self.free_ring_slots:
-            rslot = self.free_ring_slots.pop(0)
-        else:
-            _, rslot = self.cold_ring_lru.popitem(last=False)
+        rslot = self._alloc_ring_slot_safe(set())
+        if rslot < 0:
+            if self.cold_ring_lru:
+                _, rslot = self.cold_ring_lru.popitem(last=False)
+            else:
+                rslot = self.ring_start
         rc = self.lib.dsv41_cold_fetch_to_slot(cidx, rslot)
         assert rc == 0, f"cold fetch failed rc={rc} cidx={cidx}"
-        self.cold_ring_lru[cidx] = rslot
+        self._put_cold_lru(cidx, rslot)
         return rslot
 
     def hc_sinkhorn_cpu(
@@ -2217,7 +2245,10 @@ class HybridMoE(nn.Module):
             for cidx in uniq_cidxs:
                 rslot = self.cpu_eng._alloc_ring_slot_safe(prot)
                 if rslot < 0:
-                    _, rslot = ring_lru_c.popitem(last=False)
+                    if ring_lru_c:
+                        _, rslot = ring_lru_c.popitem(last=False)
+                    else:
+                        rslot = self.cpu_eng.ring_start
                 prot.add(rslot)
                 active_rslots.add(rslot)
                 cidx_to_slot[cidx] = rslot
@@ -2231,8 +2262,7 @@ class HybridMoE(nn.Module):
                 d_arr = torch.tensor(to_fetch_s, dtype=torch.int32)
                 assert self.cpu_eng.lib.dsv41_cold_fetch_batch(len(to_fetch_c), c_arr.data_ptr(), d_arr.data_ptr()) == 0
             for cidx, rslot in zip(to_fetch_c, to_fetch_s):
-                ring_lru_c[cidx] = rslot
-                ring_lru_c.move_to_end(cidx)
+                self.cpu_eng._put_cold_lru(cidx, rslot)
                 if promo_cand is None:
                     promo_cand = (miss_eids[cidx], rslot)
             for b_i, k_i, cidx, rw_v in miss_refs:
